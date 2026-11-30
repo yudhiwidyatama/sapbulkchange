@@ -1,0 +1,325 @@
+--- a/zfi_bulk_change_assign.abap
++++ b/zfi_bulk_change_assign.abap
+@@ -48,8 +48,6 @@
+   PUBLIC SECTION.
+     CONSTANTS:
+       c_assign_max_len TYPE i          VALUE 18,
+-      c_source_beban   TYPE string     VALUE 'BEBAN',
+-      c_source_vendor  TYPE string     VALUE 'VENDOR',
+       BEGIN OF c_status,
+         planned             TYPE string VALUE 'PLANNED',
+         skipped_already_set TYPE string VALUE 'SKIPPED_ALREADY_SET',
+@@ -90,7 +88,6 @@
+         doc     TYPE belnr_d,
+         year    TYPE gjahr,
+         item    TYPE buzei,
+-        source  TYPE string,
+         gl      TYPE string,
+         blart   TYPE blart,
+         budat   TYPE budat,
+@@ -129,7 +126,6 @@
+         doc     TYPE belnr_d,
+         year    TYPE gjahr,
+         item    TYPE buzei,
+-        source  TYPE char10,
+         blart   TYPE blart,
+         budat   TYPE budat,
+         gl      TYPE saknr,
+@@ -142,7 +138,6 @@
+ 
+       BEGIN OF ty_item_change,
+         item   TYPE buzei,
+-        source TYPE string,
+         old    TYPE dzuonr,
+         target TYPE dzuonr,
+       END OF ty_item_change,
+@@ -716,7 +711,6 @@
+       lv_col_doc_no   TYPE i,
+       lv_col_year     TYPE i,
+       lv_col_buzei    TYPE i,
+-      lv_col_source   TYPE i,
+       lv_col_gl       TYPE i,
+       lv_col_blart    TYPE i,
+       lv_col_budat    TYPE i,
+@@ -734,8 +728,6 @@
+           IF lv_col_year = 0. lv_col_year = ls_hcell-col. ENDIF.
+         WHEN 'BUZEI' OR 'LINE ITEM' OR 'ITEM' OR 'ITM' OR 'LINE ITEM NO' OR 'DOC. ITEM'.
+           IF lv_col_buzei = 0. lv_col_buzei = ls_hcell-col. ENDIF.
+-        WHEN 'SOURCE DATA'.
+-          IF lv_col_source = 0. lv_col_source = ls_hcell-col. ENDIF.
+         WHEN 'G/L ACCOUNT' OR 'G/L' OR 'GL ACCOUNT' OR 'HKONT' OR 'RACCT'.
+           IF lv_col_gl = 0. lv_col_gl = ls_hcell-col. ENDIF.
+         WHEN 'DOCUMENT TYPE' OR 'DOC. TYPE' OR 'DOC TYPE' OR 'TYPE' OR 'BLART'.
+@@ -822,19 +814,6 @@
+         CONTINUE.
+       ENDIF.
+ 
+-      " Optional Source Data (default to BEBAN if column is omitted in pure FBL3N exports)
+-      DATA(lv_source) = to_upper( condense( val = get_cell_value( it_cells = ls_srow-cells iv_col = lv_col_source ) ) ).
+-      IF lv_col_source > 0 AND lv_source IS NOT INITIAL.
+-        IF lv_source <> lcl_types=>c_source_beban AND lv_source <> lcl_types=>c_source_vendor.
+-          APPEND VALUE #(
+-            xl_row  = ls_srow-row_num
+-            message = |unknown Source Data '{ lv_source }'| ) TO et_errors.
+-          CONTINUE.
+-        ENDIF.
+-      ELSEIF lv_source IS INITIAL.
+-        lv_source = lcl_types=>c_source_beban.
+-      ENDIF.
+-
+       " Validate required validation fields in Excel: Document Type, Posting Date, G/L Account
+       DATA(lv_blart_raw) = to_upper( condense( val = get_cell_value( it_cells = ls_srow-cells iv_col = lv_col_blart ) ) ).
+       IF lv_blart_raw IS INITIAL.
+@@ -882,7 +861,6 @@
+         doc     = lv_doc_10
+         year    = lv_year_4
+         item    = lv_buzei
+-        source  = lv_source
+         gl      = lv_gl_raw
+         blart   = CONV blart( lv_blart_raw )
+         budat   = lv_budat
+@@ -1130,20 +1108,15 @@
+       RETURN.
+     ENDIF.
+ 
+-    " 3. Order items: BEBAN (G/L) first, then VENDOR (consistent with Python script)
+-    DATA lt_ordered TYPE lcl_types=>tt_item_changes.
+-    LOOP AT it_changes INTO DATA(ls_chg) WHERE source = lcl_types=>c_source_beban.
+-      APPEND ls_chg TO lt_ordered.
+-    ENDLOOP.
+-    LOOP AT it_changes INTO ls_chg WHERE source <> lcl_types=>c_source_beban.
+-      APPEND ls_chg TO lt_ordered.
+-    ENDLOOP.
++    " 3. Order items by document line item number (BUZEI) ascending
++    DATA(lt_ordered) = it_changes.
++    SORT lt_ordered BY item ASCENDING.
+ 
+     " 4. Call FI_DOCUMENT_CHANGE for each line item in a single LUW
+     DATA lt_accchg TYPE STANDARD TABLE OF accchg.
+     DATA ls_accchg TYPE accchg.
+ 
+-    LOOP AT lt_ordered INTO ls_chg.
++    LOOP AT lt_ordered INTO DATA(ls_chg).
+       REFRESH lt_accchg.
+       CLEAR ls_accchg.
+       ls_accchg-fdname = 'ZUONR'.
+@@ -1387,7 +1360,6 @@
+           doc     = ls_xrow-doc
+           year    = ls_xrow-year
+           item    = ls_xrow-item
+-          source  = CONV char10( ls_xrow-source )
+           blart   = ls_xrow-blart
+           budat   = ls_xrow-budat
+           gl      = CONV saknr( ls_xrow-gl )
+@@ -1426,11 +1398,13 @@
+           AND status = lcl_types=>c_status-planned.
+         APPEND VALUE lcl_types=>ty_item_change(
+           item   = ls_prow-item
+-          source = condense( val = CONV string( ls_prow-source ) )
+           old    = ls_prow-old
+           target = ls_prow-target ) TO lt_doc_changes.
+       ENDLOOP.
+ 
++      " Apply changes in ascending line item (BUZEI) order
++      SORT lt_doc_changes BY item ASCENDING.
++
+       IF lt_doc_changes IS INITIAL.
+         CONTINUE.
+       ENDIF.
+@@ -1511,19 +1485,18 @@
+   ENDMETHOD.
+ 
+   METHOD build_csv_lines.
+-    " Matches Python CSV columns: doc,year,item,source,old,target,status,message
+-    APPEND 'doc,year,item,source,old,target,status,message' TO rt_csv.
++    " CSV columns: doc,year,item,old,target,status,message
++    APPEND 'doc,year,item,old,target,status,message' TO rt_csv.
+     LOOP AT it_plan INTO DATA(ls_p).
+       DATA(lv_doc)    = escape_csv_field( condense( val = CONV string( ls_p-doc ) ) ).
+       DATA(lv_year)   = escape_csv_field( condense( val = CONV string( ls_p-year ) ) ).
+       DATA(lv_item)   = escape_csv_field( condense( val = CONV string( ls_p-item ) ) ).
+-      DATA(lv_source) = escape_csv_field( condense( val = CONV string( ls_p-source ) ) ).
+       DATA(lv_old)    = escape_csv_field( condense( val = CONV string( ls_p-old ) ) ).
+       DATA(lv_target) = escape_csv_field( condense( val = CONV string( ls_p-target ) ) ).
+       DATA(lv_status) = escape_csv_field( condense( val = CONV string( ls_p-status ) ) ).
+       DATA(lv_msg)    = escape_csv_field( condense( val = CONV string( ls_p-message ) ) ).
+ 
+-      APPEND |{ lv_doc },{ lv_year },{ lv_item },{ lv_source },{ lv_old },{ lv_target },{ lv_status },{ lv_msg }|
++      APPEND |{ lv_doc },{ lv_year },{ lv_item },{ lv_old },{ lv_target },{ lv_status },{ lv_msg }|
+         TO rt_csv.
+     ENDLOOP.
+   ENDMETHOD.
+@@ -1785,7 +1758,7 @@
+              / 'Errors      :', lv_cnt_errors.
+       ULINE.
+       LOOP AT lt_display INTO ls_row.
+-        WRITE: / ls_row-doc, ls_row-year, ls_row-item, ls_row-source,
++        WRITE: / ls_row-doc, ls_row-year, ls_row-item,
+                  ls_row-blart, ls_row-budat, ls_row-gl,
+                  ls_row-old, '->', ls_row-target, ls_row-status, ls_row-message(80).
+       ENDLOOP.
+@@ -1818,8 +1791,6 @@
+ 
+             lo_cols->get_column( 'XL_ROW' )->set_short_text( 'Row' ).
+             lo_cols->get_column( 'XL_ROW' )->set_medium_text( 'Excel Row' ).
+-            lo_cols->get_column( 'SOURCE' )->set_short_text( 'Source' ).
+-            lo_cols->get_column( 'SOURCE' )->set_medium_text( 'Source Data' ).
+             lo_cols->get_column( 'OLD' )->set_short_text( 'Old ZUONR' ).
+             lo_cols->get_column( 'OLD' )->set_medium_text( 'Old Assignment' ).
+             lo_cols->get_column( 'TARGET' )->set_short_text( 'New ZUONR' ).
+@@ -2224,7 +2195,8 @@
+         ( col = 10 value = 'Document Type' )
+         ( col = 20 value = 'Posting Date' ) ) ) TO rt_sheet.
+ 
+-    " Row 2: Valid BEBAN line for doc 100004137 / 2019 item 1 (Excel date serial 43496 = 20190131)
++    " NOTE: 'Source Data' column (col 2) is deliberately present but must be ignored by the parser.
++    " Row 2: Valid line for doc 100004137 / 2019 item 1 (Excel date serial 43496 = 20190131)
+     APPEND VALUE lcl_types=>ty_sheet_row(
+       row_num = 2
+       cells   = VALUE #(
+@@ -2237,7 +2209,7 @@
+         ( col = 10 value = 'SA' )
+         ( col = 20 value = '43496' ) ) ) TO rt_sheet.
+ 
+-    " Row 3: Valid VENDOR line for doc 100004137 / 2019 item 002
++    " Row 3: Valid line for doc 100004137 / 2019 item 002
+     APPEND VALUE lcl_types=>ty_sheet_row(
+       row_num = 3
+       cells   = VALUE #(
+@@ -2250,12 +2222,13 @@
+         ( col = 10 value = 'SA' )
+         ( col = 20 value = '2019-01-31' ) ) ) TO rt_sheet.
+ 
+-    " Row 4: Valid BEBAN line for 2nd doc 100010920 / 2019 item 1 (DD.MM.YYYY date)
++    " Row 4: Valid line for 2nd doc 100010920 / 2019 item 1 (DD.MM.YYYY date)
++    "        Source Data holds an arbitrary value -> must NOT cause an error (column is ignored)
+     APPEND VALUE lcl_types=>ty_sheet_row(
+       row_num = 4
+       cells   = VALUE #(
+         ( col = 1  value = '1000109202019' )
+-        ( col = 2  value = 'beban' )
++        ( col = 2  value = 'ANYTHING' )
+         ( col = 3  value = '1' )
+         ( col = 6  value = '51376037' )
+         ( col = 7  value = '51376037' )
+@@ -2320,7 +2293,6 @@
+     cl_abap_unit_assert=>assert_equals( exp = '0100004137' act = ls_first-doc ).
+     cl_abap_unit_assert=>assert_equals( exp = '2019'       act = ls_first-year ).
+     cl_abap_unit_assert=>assert_equals( exp = '001'        act = ls_first-item ).
+-    cl_abap_unit_assert=>assert_equals( exp = 'BEBAN'      act = ls_first-source ).
+     cl_abap_unit_assert=>assert_equals( exp = 'SA'         act = ls_first-blart ).
+     cl_abap_unit_assert=>assert_equals( exp = '20190131'   act = ls_first-budat ).
+   ENDMETHOD.
+@@ -2447,6 +2419,7 @@
+     METHODS test_validation_mismatches   FOR TESTING.
+     METHODS test_dry_run_vs_live_exec    FOR TESTING.
+     METHODS test_error_and_csv_export    FOR TESTING.
++    METHODS test_changes_ordered_by_buzei FOR TESTING.
+ ENDCLASS.
+ 
+ CLASS ltcl_orchestrator_test IMPLEMENTATION.
+@@ -2462,11 +2435,11 @@
+       ( doc = '0100010920' year = '2019' item = '002' racct = '0051376037' blart = 'SA' budat = '20190228' assignment = 'OLD2' ) ).
+ 
+     DATA(lt_rows) = VALUE lcl_types=>tt_excel_rows(
+-      ( xl_row = 2 doc = '0100004137' year = '2019' item = '001' source = 'BEBAN'  gl = '51376037' blart = 'SA' budat = '20190131' target = 'P-1409SCC-TTES0601' )
+-      ( xl_row = 3 doc = '0100004137' year = '2019' item = '002' source = 'VENDOR' gl = '20101002' blart = 'SA' budat = '20190131' target = 'P-1409SCC-TTES0601' )
+-      ( xl_row = 4 doc = '0100004137' year = '2019' item = '003' source = 'BEBAN'  gl = '51376037' blart = 'SA' budat = '20190131' target = 'P-1409SCC-TTES0601' )
+-      ( xl_row = 5 doc = '0100010920' year = '2019' item = '002' source = 'BEBAN'  gl = '51376037' blart = 'SA' budat = '20190228' target = 'P-1411SCC-TTES0717' )
+-      ( xl_row = 6 doc = '0100099999' year = '2019' item = '001' source = 'BEBAN'  gl = '51376037' blart = 'SA' budat = '20190131' target = 'P-1411SCC-TTES0717' ) ).
++      ( xl_row = 2 doc = '0100004137' year = '2019' item = '001' gl = '51376037' blart = 'SA' budat = '20190131' target = 'P-1409SCC-TTES0601' )
++      ( xl_row = 3 doc = '0100004137' year = '2019' item = '002' gl = '20101002' blart = 'SA' budat = '20190131' target = 'P-1409SCC-TTES0601' )
++      ( xl_row = 4 doc = '0100004137' year = '2019' item = '003' gl = '51376037' blart = 'SA' budat = '20190131' target = 'P-1409SCC-TTES0601' )
++      ( xl_row = 5 doc = '0100010920' year = '2019' item = '002' gl = '51376037' blart = 'SA' budat = '20190228' target = 'P-1411SCC-TTES0717' )
++      ( xl_row = 6 doc = '0100099999' year = '2019' item = '001' gl = '51376037' blart = 'SA' budat = '20190131' target = 'P-1411SCC-TTES0717' ) ).
+ 
+     DATA(lt_keys) = VALUE lcl_types=>tt_doc_keys(
+       ( doc = '0100004137' year = '2019' )
+@@ -2502,11 +2475,11 @@
+ 
+     DATA(lt_rows) = VALUE lcl_types=>tt_excel_rows(
+       " Row 1: Document Type mismatch (KR vs SA)
+-      ( xl_row = 2 doc = '0100004137' year = '2019' item = '001' source = 'BEBAN'  gl = '51376037' blart = 'KR' budat = '20190131' target = 'NEW_VAL' )
++      ( xl_row = 2 doc = '0100004137' year = '2019' item = '001' gl = '51376037' blart = 'KR' budat = '20190131' target = 'NEW_VAL' )
+       " Row 2: Posting Date mismatch (20190228 vs 20190131)
+-      ( xl_row = 3 doc = '0100004137' year = '2019' item = '002' source = 'VENDOR' gl = '20101002' blart = 'SA' budat = '20190228' target = 'NEW_VAL' )
++      ( xl_row = 3 doc = '0100004137' year = '2019' item = '002' gl = '20101002' blart = 'SA' budat = '20190228' target = 'NEW_VAL' )
+       " Row 3: G/L Account mismatch (99999999 vs 51376037)
+-      ( xl_row = 4 doc = '0100004137' year = '2019' item = '003' source = 'BEBAN'  gl = '99999999' blart = 'SA' budat = '20190131' target = 'NEW_VAL' ) ).
++      ( xl_row = 4 doc = '0100004137' year = '2019' item = '003' gl = '99999999' blart = 'SA' budat = '20190131' target = 'NEW_VAL' ) ).
+ 
+     DATA(lt_keys) = VALUE lcl_types=>tt_doc_keys( ( doc = '0100004137' year = '2019' ) ).
+ 
+@@ -2539,8 +2512,8 @@
+       ( doc = '0100004137' year = '2019' item = '002' racct = '0020101002' blart = 'SA' budat = '20190131' assignment = 'P-1409SCC-TTES0601' ) ).
+ 
+     DATA(lt_rows) = VALUE lcl_types=>tt_excel_rows(
+-      ( xl_row = 2 doc = '0100004137' year = '2019' item = '001' source = 'BEBAN'  gl = '51376037' blart = 'SA' budat = '20190131' target = 'P-1409SCC-TTES0601' )
+-      ( xl_row = 3 doc = '0100004137' year = '2019' item = '002' source = 'VENDOR' gl = '20101002' blart = 'SA' budat = '20190131' target = 'P-1409SCC-TTES0601' ) ).
++      ( xl_row = 2 doc = '0100004137' year = '2019' item = '001' gl = '51376037' blart = 'SA' budat = '20190131' target = 'P-1409SCC-TTES0601' )
++      ( xl_row = 3 doc = '0100004137' year = '2019' item = '002' gl = '20101002' blart = 'SA' budat = '20190131' target = 'P-1409SCC-TTES0601' ) ).
+     DATA(lt_keys) = VALUE lcl_types=>tt_doc_keys( ( doc = '0100004137' year = '2019' ) ).
+ 
+     DATA(lo_changer) = NEW ltd_mock_changer( ).
+@@ -2557,13 +2530,47 @@
+     cl_abap_unit_assert=>assert_equals( exp = 'CHANGED' act = lt_plan[ 2 ]-status ).
+   ENDMETHOD.
+ 
++  METHOD test_changes_ordered_by_buzei.
++    " Excel rows arrive in scrambled order; changes must be sent in ascending BUZEI order
++    DATA(lo_db) = NEW ltd_mock_db( ).
++    lo_db->mt_items = VALUE #(
++      ( doc = '0100004137' year = '2019' item = '001' racct = '0051376037' blart = 'SA' budat = '20190131' assignment = 'OLD1' )
++      ( doc = '0100004137' year = '2019' item = '002' racct = '0020101002' blart = 'SA' budat = '20190131' assignment = 'OLD2' )
++      ( doc = '0100004137' year = '2019' item = '003' racct = '0051376037' blart = 'SA' budat = '20190131' assignment = 'OLD3' ) ).
++    lo_db->mt_post_items = VALUE #(
++      ( doc = '0100004137' year = '2019' item = '001' racct = '0051376037' blart = 'SA' budat = '20190131' assignment = 'NEW_VAL' )
++      ( doc = '0100004137' year = '2019' item = '002' racct = '0020101002' blart = 'SA' budat = '20190131' assignment = 'NEW_VAL' )
++      ( doc = '0100004137' year = '2019' item = '003' racct = '0051376037' blart = 'SA' budat = '20190131' assignment = 'NEW_VAL' ) ).
++
++    DATA(lt_rows) = VALUE lcl_types=>tt_excel_rows(
++      ( xl_row = 2 doc = '0100004137' year = '2019' item = '003' gl = '51376037' blart = 'SA' budat = '20190131' target = 'NEW_VAL' )
++      ( xl_row = 3 doc = '0100004137' year = '2019' item = '001' gl = '51376037' blart = 'SA' budat = '20190131' target = 'NEW_VAL' )
++      ( xl_row = 4 doc = '0100004137' year = '2019' item = '002' gl = '20101002' blart = 'SA' budat = '20190131' target = 'NEW_VAL' ) ).
++    DATA(lt_keys) = VALUE lcl_types=>tt_doc_keys( ( doc = '0100004137' year = '2019' ) ).
++
++    DATA(lo_changer) = NEW ltd_mock_changer( ).
++    DATA(lo_orch)    = NEW lcl_orchestrator( io_db = lo_db io_changer = lo_changer ).
++
++    lo_orch->run(
++      iv_bukrs      = '1000'
++      iv_mode       = lcl_types=>c_mode-execute
++      it_excel_rows = lt_rows
++      it_doc_keys   = lt_keys ).
++
++    cl_abap_unit_assert=>assert_equals( exp = 1 act = lo_changer->mv_calls ).
++    cl_abap_unit_assert=>assert_equals( exp = 3 act = lines( lo_changer->mt_last_changes ) ).
++    cl_abap_unit_assert=>assert_equals( exp = '001' act = lo_changer->mt_last_changes[ 1 ]-item ).
++    cl_abap_unit_assert=>assert_equals( exp = '002' act = lo_changer->mt_last_changes[ 2 ]-item ).
++    cl_abap_unit_assert=>assert_equals( exp = '003' act = lo_changer->mt_last_changes[ 3 ]-item ).
++  ENDMETHOD.
++
+   METHOD test_error_and_csv_export.
+     DATA(lo_db) = NEW ltd_mock_db( ).
+     lo_db->mt_items = VALUE #(
+       ( doc = '0100004137' year = '2019' item = '001' racct = '0051376037' blart = 'SA' budat = '20190131' assignment = 'BPR NTB Sumbawa' ) ).
+ 
+     DATA(lt_rows) = VALUE lcl_types=>tt_excel_rows(
+-      ( xl_row = 2 doc = '0100004137' year = '2019' item = '001' source = 'BEBAN' gl = '51376037' blart = 'SA' budat = '20190131' target = 'P-1409SCC-TTES0601' ) ).
++      ( xl_row = 2 doc = '0100004137' year = '2019' item = '001' gl = '51376037' blart = 'SA' budat = '20190131' target = 'P-1409SCC-TTES0601' ) ).
+     DATA(lt_keys) = VALUE lcl_types=>tt_doc_keys( ( doc = '0100004137' year = '2019' ) ).
+ 
+     DATA(lo_changer) = NEW ltd_mock_changer( ).
+@@ -2581,10 +2588,10 @@
+     DATA(lt_csv) = lcl_orchestrator=>build_csv_lines( lt_plan ).
+     cl_abap_unit_assert=>assert_equals( exp = 2 act = lines( lt_csv ) ).
+     cl_abap_unit_assert=>assert_equals(
+-      exp = 'doc,year,item,source,old,target,status,message'
++      exp = 'doc,year,item,old,target,status,message'
+       act = lt_csv[ 1 ] ).
+     cl_abap_unit_assert=>assert_char_cp(
+       act = lt_csv[ 2 ]
+-      exp = '0100004137,2019,001,BEBAN,BPR NTB Sumbawa,P-1409SCC-TTES0601,SEND_ERROR,*' ).
++      exp = '0100004137,2019,001,BPR NTB Sumbawa,P-1409SCC-TTES0601,SEND_ERROR,*' ).
+   ENDMETHOD.
+ ENDCLASS.

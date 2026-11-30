@@ -1,0 +1,66 @@
+name: Apply patches
+
+# Applies patches/*.patch to the repository.
+#  - push to patch/** branches touching patches/**  -> apply + commit on that branch + open PR to main
+#  - manual run (workflow_dispatch) from any branch -> same
+on:
+  push:
+    branches:
+      - 'patch/**'
+    paths:
+      - 'patches/**'
+      - '.github/scripts/apply_patches.sh'
+      - '.github/workflows/apply-patches.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  pull-requests: write
+
+concurrency:
+  group: apply-patches-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  apply:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Apply patches
+        run: bash .github/scripts/apply_patches.sh
+
+      - name: Commit and push changes
+        id: commit
+        run: |
+          if git diff --quiet && [ -z "$(git ls-files --others --exclude-standard)" ]; then
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+            echo "Working tree clean - patches were already applied."
+            exit 0
+          fi
+          git config user.name  "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A
+          git commit -m "Apply patches from patches/ (order changes by BUZEI, drop Source Data)"
+          git push origin "HEAD:${GITHUB_REF_NAME}"
+          echo "changed=true" >> "$GITHUB_OUTPUT"
+
+      - name: Open pull request into main
+        if: github.ref_name != github.event.repository.default_branch
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          base="${{ github.event.repository.default_branch }}"
+          existing=$(gh pr list --head "$GITHUB_REF_NAME" --base "$base" --state open --json number --jq '.[0].number')
+          if [ -n "$existing" ]; then
+            echo "PR #$existing already open."
+            exit 0
+          fi
+          gh pr create \
+            --base "$base" --head "$GITHUB_REF_NAME" \
+            --title "Order FI assignment changes by BUZEI; ignore Source Data" \
+            --body "Applies \`patches/*.patch\` to \`zfi_bulk_change_assign.abap\`: changes are ordered by line item (BUZEI) instead of BEBAN/VENDOR, and the Source Data column is no longer read. Includes a new ABAP Unit test for the ordering."
